@@ -3,5 +3,5 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
-wificonfig.h
-memvidagentmemory.instructions.md
+.vscode/extensions.json
+.claude/*
