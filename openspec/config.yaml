@@ -1,0 +1,42 @@
+schema: spec-driven
+
+context: |
+  Language: English
+  All artifacts must be written in English.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  Everything produced for this repository is in English: source code, identifiers,
+  comments, log messages, examples, README, commit messages and OpenSpec artifacts,
+  even when the conversation with the maintainer happens in another language.
+
+  Project: EthWiFiManager, an Arduino/PlatformIO library for ESP32 (classic, S3, C3)
+  built on ESP-IDF esp_eth/esp_netif. It manages SPI Ethernet (W5500, DM9051,
+  KSZ8851SNL) or internal EMAC + RMII PHY, with WiFi STA fallback and an optional
+  AP-Router (NAT) mode. Public API mimics the Arduino WiFi class.
+  Reference hardware: Waveshare ESP32-S3-ETH (W5500 on SPI2_HOST: SCK 13, MISO 12,
+  MOSI 11, CS 14, INT 10, RST 9).
+  Must stay compatible with ESP-IDF 4.x and 5.x (Arduino-ESP32 2.x and 3.x) via
+  ESP_IDF_VERSION guards. Keep defaults backward compatible; new behaviour is opt-in.
+  The maintainer builds and flashes the examples in VSCode/PlatformIO; hardware
+  verification is done by the maintainer on the board.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always include a "Non-goals" section
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

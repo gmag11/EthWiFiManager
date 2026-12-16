@@ -9,6 +9,8 @@ ESP32 library that manages connectivity with a preference for SPI Ethernet (W550
 - WiFi-only mode (disable Ethernet via configuration).
 - DHCP by default on both WiFi and Ethernet.
 - Optional static IP for WiFi and Ethernet via a `config(...)` style API.
+- Optional **hardware reset pin** for SPI Ethernet modules, so a warm reboot never leaves the module in a stale state.
+- **Ethernet DHCP server mode** (opt-in, ESP-IDF >= 5.1): the ESP32 hands an address to a device connected directly to its Ethernet port, with no router needed.
 - Simple API similar to the basic `WiFi` usage:
   - `begin()`
   - `beginApRouter()`
@@ -32,6 +34,7 @@ Included examples:
 - `EthernetStaticFallbackWiFi` (static Ethernet + WiFi fallback)
 - `BothStatic` (static WiFi and Ethernet)
 - `EthApRouter` (AP-Router: WiFi AP sharing Ethernet via NAT)
+- `EthDhcpServer` (point-to-point Ethernet link where the ESP32 is the DHCP server)
 
 ## Supported Ethernet Hardware
 
@@ -82,6 +85,20 @@ cfg.ethernet.intPin   = GPIO_NUM_10; // INT pin is mandatory — must be physica
 
 > **Note**: The ESP-IDF driver for all three SPI Ethernet chips requires a physical interrupt GPIO.  
 > `GPIO_NUM_NC` is rejected at init time; always wire the INT pin.
+
+> **Warning: the Ethernet SPI host belongs to the ESP-IDF driver.**  
+> Do not use the same SPI peripheral for other devices. On ESP32-S3 and ESP32-C3, Arduino's `SPIClass(FSPI)` is the same SPI2 peripheral as `SPI2_HOST`, so other Arduino SPI devices must use `HSPI` (SPI3) when the Ethernet module is on `SPI2_HOST`.
+> If your application initialises the Ethernet SPI host itself before `begin()`, the library leaves it initialised after probing the module.
+
+### Reset pin
+
+`cfg.ethernet.resetPin` is the module's hardware reset (RST) line. It defaults to `GPIO_NUM_NC`, which means "not wired" and keeps the behaviour of earlier versions: no GPIO is driven.
+
+```cpp
+cfg.ethernet.resetPin = GPIO_NUM_9; // Waveshare ESP32-S3-ETH
+```
+
+When it is set, the library resets the module before probing it (RST low for 1 ms, then 10 ms settle) and also passes the pin to the ESP-IDF PHY driver. Wiring and configuring the reset pin is recommended for unattended devices: without it, a watchdog reboot or `ESP.restart()` can leave the W5500 in a stale state and Ethernet stays down until a power cycle.
 
 Chip support is compiled in via Kconfig / `sdkconfig`:
 
@@ -153,6 +170,46 @@ cfg.ethernet.config(IPAddress(192,168,5,60), IPAddress(192,168,5,1), IPAddress(2
 cfg.wifi.useDHCP();
 cfg.ethernet.useDHCP();
 ```
+
+## DHCP server on Ethernet (point-to-point)
+
+For a device connected straight to the ESP32 with a cable (a PV inverter, a PC, a PLC...), with no router and no DHCP server on the link, the ESP32 can be the DHCP server. The peer is left at its factory DHCP-client settings and a factory reset of the peer no longer breaks the link.
+
+```cpp
+EthWiFiManager::Config cfg;
+cfg.ethernet.resetPin = GPIO_NUM_9;
+cfg.ethernet.dhcpServer(IPAddress(192,168,7,1), IPAddress(255,255,255,0));
+
+// Optional overrides:
+// cfg.ethernet.dhcpPoolStart = IPAddress(192,168,7,2); // default: server address + 1
+// cfg.ethernet.dhcpPoolSize  = 1;                      // default: 1 address
+
+network.onEvent([](EthWiFiManager::Event event, IPAddress ip) {
+    if (event == EthWiFiManager::Event::EthClientAssigned) {
+        Serial.printf("Peer got %s\n", ip.toString().c_str());
+    }
+});
+network.begin(cfg);
+```
+
+- The pool defaults to a single address (server + 1), so the peer always gets the same IP, even after the ESP32 reboots. With the default settings, `ethernetPeerIP()` returns that address even before the first lease. (ESP-IDF refuses a pool whose first and last address are equal, so a one-address pool is handed to it as two addresses; a single peer always receives the first one.)
+- The offers carry the address and netmask only. **No router (gateway) and no DNS server** are offered, so the peer does not try to reach other networks through the ESP32.
+- Ethernet is a **local-only link**. It never becomes the default route, never stops the WiFi STA, and does not take part in Ethernet/WiFi failover. WiFi STA can stay connected to the Internet at the same time.
+  - `status()`, `isConnected()`, `activeInterface()`, `localIP()`, `gatewayIP()` and `subnetMask()` describe the WiFi STA only.
+  - `ethernetLinkUp()`, `ethernetHasIP()`, `getEthernetIP()` and `ethernetPeerIP()` describe the Ethernet link.
+  - `EthLinkUp`, `EthGotIP` (with the server address) and `EthLinkDown` are fired, but `InterfaceChanged` is not, because the active route does not change.
+  - `EthClientAssigned` carries the address leased to the peer. Leases of the soft-AP (`enableAP()`) do not fire it.
+- A peer that keeps an old lease from another network and never re-requests it stays unreachable until it renews. Resetting the module (`resetPin`) makes the link go down and up, which makes standard DHCP clients acquire again.
+- Requires **ESP-IDF >= 5.1** (Arduino-ESP32 3.x). On older versions `begin()` returns false and logs an error. The `dhcpServer()` API and the config fields still compile everywhere.
+- It cannot be used with `beginApRouter()`, where Ethernet is the upstream: it returns false and logs an error.
+
+## Changes in 0.4.0
+
+- New `ethernet.resetPin`, `ethernet.dhcpServer()`, `ethernet.dhcpPoolStart`, `ethernet.dhcpPoolSize`, `ethernetPeerIP()` and `Event::EthClientAssigned`. All are opt-in; the defaults behave like 0.3.3.
+- **Static Ethernet IP:** the address is now applied before the driver starts, so no DHCP request is ever sent, and `EthGotIP` / `InterfaceChanged` fire exactly once per link-up. Before, depending on event-handler order, they could be fired twice.
+- The SPI probe frees the SPI bus only when the probe itself initialised it.
+- A failed Ethernet initialisation releases everything it created, so `enableEthernet()` can retry cleanly.
+- `Event` has a new value. An application that switches over every `Event` without a `default:` label gets a `-Wswitch` warning until it handles `EthClientAssigned`.
 
 ## AP-Router Mode
 

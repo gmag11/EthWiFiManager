@@ -5,6 +5,9 @@
 #include <esp_idf_version.h>
 #include <esp_netif_net_stack.h>
 #include <lwip/netif.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+#include <dhcpserver/dhcpserver.h>
+#endif
 
 EthWiFiManager *EthWiFiManager::s_instance = nullptr;
 
@@ -64,6 +67,28 @@ static esp_ip4_addr_t toEspIp4(const IPAddress &ip)
     return out;
 }
 
+/// Convert an Arduino IPAddress to a host-order integer (a.b.c.d -> 0xAABBCCDD).
+static uint32_t ipToHost(const IPAddress &ip)
+{
+    return (static_cast<uint32_t>(ip[0]) << 24) | (static_cast<uint32_t>(ip[1]) << 16) |
+           (static_cast<uint32_t>(ip[2]) << 8) | static_cast<uint32_t>(ip[3]);
+}
+
+static IPAddress ipFromHost(uint32_t host)
+{
+    return IPAddress((host >> 24) & 0xFF, (host >> 16) & 0xFF, (host >> 8) & 0xFF, host & 0xFF);
+}
+
+/// First address of the DHCP lease pool: the configured one, or server address + 1.
+static IPAddress dhcpPoolStartOf(const EthWiFiManager::EthernetConfig &eth)
+{
+    if (eth.dhcpPoolStart != IPAddress((uint32_t)0))
+    {
+        return eth.dhcpPoolStart;
+    }
+    return ipFromHost(ipToHost(eth.localIP) + 1);
+}
+
 bool EthWiFiManager::begin(const Config &config)
 {
     if (m_started)
@@ -76,6 +101,14 @@ bool EthWiFiManager::begin(const Config &config)
     {
         m_config.logTag = "EthWiFiManager";
     }
+
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 1, 0)
+    if (m_config.ethernet.dhcpServerEnabled)
+    {
+        ESP_LOGE(m_config.logTag, "Ethernet DHCP server mode requires ESP-IDF >= 5.1 (Arduino-ESP32 3.x)");
+        return false;
+    }
+#endif
 
     s_instance = this;
 
@@ -102,6 +135,7 @@ bool EthWiFiManager::begin(const Config &config)
         if (m_config.ethernet.mode == EthernetMode::Spi)
 #endif
         {
+            resetSpiModule();
             ethernetOk = probeSpiModule();
             if (!ethernetOk)
             {
@@ -150,6 +184,13 @@ bool EthWiFiManager::beginApRouter(const ApRouterConfig &config)
         return true;
     }
 
+    if (config.ethernet.dhcpServerEnabled)
+    {
+        const char *tag = (config.logTag != nullptr) ? config.logTag : "EthWiFiManager";
+        ESP_LOGE(tag, "Ethernet DHCP server mode cannot be used for the AP-Router upstream");
+        return false;
+    }
+
     m_apRouterConfig = config;
     m_config.logTag = (config.logTag != nullptr) ? config.logTag : "EthWiFiManager";
     m_config.ethernet = config.ethernet;
@@ -168,6 +209,7 @@ bool EthWiFiManager::beginApRouter(const ApRouterConfig &config)
         if (m_config.ethernet.mode == EthernetMode::Spi)
 #endif
         {
+            resetSpiModule();
             ethernetOk = probeSpiModule();
             if (!ethernetOk)
             {
@@ -196,7 +238,7 @@ bool EthWiFiManager::beginApRouter(const ApRouterConfig &config)
 
 wl_status_t EthWiFiManager::status() const
 {
-    if (m_ethHasIp)
+    if (ethIsRoute())
     {
         return WL_CONNECTED;
     }
@@ -208,7 +250,7 @@ IPAddress EthWiFiManager::localIP() const
     esp_netif_ip_info_t info = {};
     esp_netif_t *netif = nullptr;
 
-    if (m_ethHasIp && m_ethNetif != nullptr)
+    if (ethIsRoute() && m_ethNetif != nullptr)
     {
         netif = m_ethNetif;
     }
@@ -230,7 +272,7 @@ IPAddress EthWiFiManager::gatewayIP() const
     esp_netif_ip_info_t info = {};
     esp_netif_t *netif = nullptr;
 
-    if (m_ethHasIp && m_ethNetif != nullptr)
+    if (ethIsRoute() && m_ethNetif != nullptr)
     {
         netif = m_ethNetif;
     }
@@ -252,7 +294,7 @@ IPAddress EthWiFiManager::subnetMask() const
     esp_netif_ip_info_t info = {};
     esp_netif_t *netif = nullptr;
 
-    if (m_ethHasIp && m_ethNetif != nullptr)
+    if (ethIsRoute() && m_ethNetif != nullptr)
     {
         netif = m_ethNetif;
     }
@@ -284,6 +326,27 @@ bool EthWiFiManager::ethernetHasIP() const
     return m_ethHasIp;
 }
 
+IPAddress EthWiFiManager::ethernetPeerIP() const
+{
+    const auto &eth = m_config.ethernet;
+    if (!eth.dhcpServerEnabled)
+    {
+        return IPAddress((uint32_t)0);
+    }
+    const uint32_t peer = m_ethPeerIp;
+    if (peer != 0)
+    {
+        return IPAddress(peer);
+    }
+    // Nothing leased yet. With a single-address pool the peer can only get that address
+    // (this also covers an ESP32 reboot while the peer keeps its previous lease).
+    if (eth.dhcpPoolSize <= 1)
+    {
+        return dhcpPoolStartOf(eth);
+    }
+    return IPAddress((uint32_t)0);
+}
+
 bool EthWiFiManager::isEthernetEnabled() const
 {
     return m_ethHandle != nullptr;
@@ -296,7 +359,7 @@ bool EthWiFiManager::isWiFiEnabled() const
 
 EthWiFiManager::ActiveInterface EthWiFiManager::activeInterface() const
 {
-    if (m_ethHasIp)
+    if (ethIsRoute())
     {
         return ActiveInterface::Ethernet;
     }
@@ -352,6 +415,7 @@ bool EthWiFiManager::enableEthernet()
     if (m_config.ethernet.mode == EthernetMode::Spi)
 #endif
     {
+        resetSpiModule();
         ethernetOk = probeSpiModule();
         if (!ethernetOk)
         {
@@ -379,17 +443,19 @@ bool EthWiFiManager::disableEthernet()
         return false;
     }
 
-    const bool hadIp = m_ethHasIp;
+    // In DHCP server mode Ethernet is a local-only link: the active route is not
+    // affected, so there is no InterfaceChanged event and no WiFi fallback.
+    const bool hadRoute = ethIsRoute();
     m_ethLinkUp = false;
     m_ethHasIp  = false;
     ESP_LOGI(m_config.logTag, "[ETH] Disabled by user");
     fireEvent(Event::EthLinkDown);
-    if (hadIp)
+    if (hadRoute)
     {
         fireEvent(Event::InterfaceChanged);
     }
 
-    if (m_wifiEnabled)
+    if (m_wifiEnabled && !m_config.ethernet.dhcpServerEnabled)
     {
         startWiFi();
     }
@@ -502,7 +568,7 @@ bool EthWiFiManager::isAPActive() const
 
 bool EthWiFiManager::isConnected() const
 {
-    return m_ethHasIp || (WiFi.status() == WL_CONNECTED);
+    return ethIsRoute() || (WiFi.status() == WL_CONNECTED);
 }
 
 IPAddress EthWiFiManager::apLocalIP() const
@@ -924,6 +990,26 @@ void EthWiFiManager::dnsProxyLoop()
 }
 #endif // ETHWIFI_AP_ROUTER
 
+void EthWiFiManager::resetSpiModule()
+{
+    const gpio_num_t pin = m_config.ethernet.resetPin;
+    if (pin == GPIO_NUM_NC)
+    {
+        return;
+    }
+
+    // The W5500 needs RST low for >= 500 us and about 1 ms for its PLL to lock.
+    // The ESP-IDF PHY driver only holds the pin low for 100 us, so reset it here
+    // with margin before the probe (the driver is not installed yet at that point).
+    ESP_LOGI(m_config.logTag, "[ETH] Hardware reset of SPI module (GPIO%d)", static_cast<int>(pin));
+    gpio_reset_pin(pin);
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(pin, 0);
+    delayMicroseconds(1000);
+    gpio_set_level(pin, 1);
+    delay(10);
+}
+
 bool EthWiFiManager::probeSpiModule()
 {
     const auto &eth = m_config.ethernet;
@@ -941,6 +1027,9 @@ bool EthWiFiManager::probeSpiModule()
         ESP_LOGW(m_config.logTag, "SPI probe: spi_bus_initialize failed: %s", esp_err_to_name(err));
         return false;
     }
+    // ESP_ERR_INVALID_STATE means somebody else already initialised the bus: it is
+    // theirs, so the probe must leave it initialised when it is done.
+    const bool ownsBus = (err == ESP_OK);
 
     // Probe uses raw bytes (no command/address phase separation) so all chips can be read uniformly
     spi_device_interface_config_t devCfg = {};
@@ -954,7 +1043,10 @@ bool EthWiFiManager::probeSpiModule()
     if (err != ESP_OK)
     {
         ESP_LOGW(m_config.logTag, "SPI probe: spi_bus_add_device failed: %s", esp_err_to_name(err));
-        spi_bus_free(eth.spiHost);
+        if (ownsBus)
+        {
+            spi_bus_free(eth.spiHost);
+        }
         return false;
     }
 
@@ -1029,41 +1121,260 @@ bool EthWiFiManager::probeSpiModule()
     }
 
     spi_bus_remove_device(dev);
-    spi_bus_free(eth.spiHost);
+    if (ownsBus)
+    {
+        spi_bus_free(eth.spiHost);
+    }
     return found;
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+/// Sets the lease range and the offered options of the DHCP server of m_ethNetif.
+/// Must run before esp_eth_start(). The server itself is started by ESP-IDF when the
+/// netif is started (the netif has ESP_NETIF_FLAG_AUTOUP).
+bool EthWiFiManager::configureDhcpServer()
+{
+    const auto &eth = m_config.ethernet;
+
+    // The options can only be changed while the server is stopped.
+    esp_err_t err = esp_netif_dhcps_stop(m_ethNetif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+    {
+        ESP_LOGE(m_config.logTag, "[ETH] esp_netif_dhcps_stop failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    const uint32_t startHost = ipToHost(dhcpPoolStartOf(eth));
+    uint32_t size = eth.dhcpPoolSize;
+    if (size < 2)
+    {
+        // esp_netif_dhcps_option() rejects a pool whose start equals its end, so a
+        // single-address pool is handed over as {start, start + 1}. A single peer
+        // always receives the first address.
+        size = 2;
+    }
+    const uint32_t endHost = startHost + size - 1;
+
+    dhcps_lease_t lease = {};
+    lease.enable = true;
+    lease.start_ip.addr = toEspIp4(ipFromHost(startHost)).addr;
+    lease.end_ip.addr = toEspIp4(ipFromHost(endHost)).addr;
+    err = esp_netif_dhcps_option(m_ethNetif, ESP_NETIF_OP_SET, ESP_NETIF_REQUESTED_IP_ADDRESS,
+                                 &lease, sizeof(lease));
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(m_config.logTag,
+                 "[ETH] DHCP server: invalid lease pool %s..%s for server %s/%s: %s",
+                 ipFromHost(startHost).toString().c_str(), ipFromHost(endHost).toString().c_str(),
+                 eth.localIP.toString().c_str(), eth.subnet.toString().c_str(), esp_err_to_name(err));
+        return false;
+    }
+
+    // Local link only: offer neither a router (gateway) nor DNS servers.
+    uint8_t offer = 0;
+    err = esp_netif_dhcps_option(m_ethNetif, ESP_NETIF_OP_SET, ESP_NETIF_ROUTER_SOLICITATION_ADDRESS,
+                                 &offer, sizeof(offer));
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(m_config.logTag, "[ETH] DHCP server: disabling router option failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = esp_netif_dhcps_option(m_ethNetif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+                                 &offer, sizeof(offer));
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(m_config.logTag, "[ETH] DHCP server: disabling DNS option failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    // esp_netif_dhcps_stop() left the server in the STOPPED state, in which
+    // esp_netif_start() would not start it. While the netif is not up yet this call only
+    // re-arms it (state INIT), so ESP-IDF starts the server together with the netif.
+    err = esp_netif_dhcps_start(m_ethNetif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED)
+    {
+        ESP_LOGE(m_config.logTag, "[ETH] esp_netif_dhcps_start failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    ESP_LOGI(m_config.logTag, "[ETH] DHCP server: " IPSTR "/%s pool %s..%s (no router, no DNS)",
+             IP2STR(&m_ethServerIpInfo.ip), eth.subnet.toString().c_str(),
+             ipFromHost(startHost).toString().c_str(), ipFromHost(endHost).toString().c_str());
+    return true;
+}
+#endif // ESP_IDF_VERSION >= 5.1
+
+/// Releases, in reverse order, everything initEthernet() may have created. Every
+/// step checks that its resource exists, so it is safe after a partial initialisation
+/// and when called more than once.
+void EthWiFiManager::teardownEthernet()
+{
+    bool driverReleased = true;
+
+    if (m_ethHandle != nullptr)
+    {
+        esp_eth_stop(m_ethHandle); // error ignored: it fails when the driver is not started
+    }
+
+    if (m_ethGlue != nullptr)
+    {
+        esp_eth_del_netif_glue(m_ethGlue);
+        m_ethGlue = nullptr;
+    }
+
+    if (m_ethHandle != nullptr)
+    {
+        const esp_err_t err = esp_eth_driver_uninstall(m_ethHandle);
+        if (err != ESP_OK)
+        {
+            // Still referenced: freeing MAC/PHY now would leave the driver with dangling pointers.
+            ESP_LOGE(m_config.logTag, "esp_eth_driver_uninstall failed: %s (MAC/PHY objects are leaked)",
+                     esp_err_to_name(err));
+            driverReleased = false;
+        }
+        m_ethHandle = nullptr;
+    }
+
+    // esp_eth_driver_uninstall() only deinitialises the MAC and the PHY; deleting them
+    // is up to us, both after an uninstall and when the driver was never installed.
+    if (driverReleased)
+    {
+        if (m_ethMac != nullptr)
+        {
+            m_ethMac->del(m_ethMac);
+        }
+        if (m_ethPhy != nullptr)
+        {
+            m_ethPhy->del(m_ethPhy);
+        }
+    }
+    m_ethMac = nullptr;
+    m_ethPhy = nullptr;
+
+    if (m_ethEventInst != nullptr)
+    {
+        esp_event_handler_instance_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, m_ethEventInst);
+        m_ethEventInst = nullptr;
+    }
+    if (m_ipGotInst != nullptr)
+    {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, m_ipGotInst);
+        m_ipGotInst = nullptr;
+    }
+    if (m_ipLostInst != nullptr)
+    {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_ETH_LOST_IP, m_ipLostInst);
+        m_ipLostInst = nullptr;
+    }
+    if (m_ipApAssignedInst != nullptr)
+    {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, m_ipApAssignedInst);
+        m_ipApAssignedInst = nullptr;
+    }
+
+    if (m_ethNetif != nullptr)
+    {
+        esp_netif_destroy(m_ethNetif);
+        m_ethNetif = nullptr;
+    }
+
+    if (m_ethOwnsSpiBus)
+    {
+        spi_bus_free(m_config.ethernet.spiHost);
+        m_ethOwnsSpiBus = false;
+    }
+
+    m_ethLinkUp = false;
+    m_ethHasIp = false;
 }
 
 bool EthWiFiManager::initEthernet()
 {
-    esp_netif_config_t netifCfg = ESP_NETIF_DEFAULT_ETH();
-    m_ethNetif = esp_netif_new(&netifCfg);
+    // Every failure below goes through fail(): it releases whatever was created so far,
+    // so enableEthernet() can retry from a clean state.
+    const auto fail = [this]() {
+        teardownEthernet();
+        return false;
+    };
+
+    const bool dhcpServerMode = m_config.ethernet.dhcpServerEnabled;
+    const bool staticIp = !m_config.ethernet.useDhcp && !dhcpServerMode;
+    m_ethPeerIp = 0;
+
+    // ---- Network interface ----
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    if (dhcpServerMode)
+    {
+        // Local-link variant of the default Ethernet netif: DHCP server instead of
+        // DHCP client, no IP events, lowest route priority (never the default route).
+        // AUTOUP brings the netif up when it is started, which is what makes ESP-IDF
+        // start the DHCP server (esp_netif_up() on link-up does not start it).
+        m_ethServerIpInfo = {};
+        m_ethServerIpInfo.ip = toEspIp4(m_config.ethernet.localIP);
+        m_ethServerIpInfo.netmask = toEspIp4(m_config.ethernet.subnet);
+
+        esp_netif_inherent_config_t base = *ESP_NETIF_BASE_DEFAULT_ETH;
+        base.flags = static_cast<esp_netif_flags_t>(ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP);
+        base.ip_info = &m_ethServerIpInfo;
+        base.get_ip_event = 0;
+        base.lost_ip_event = 0;
+        base.route_prio = 1;
+
+        esp_netif_config_t serverNetifCfg = ESP_NETIF_DEFAULT_ETH();
+        serverNetifCfg.base = &base;
+        m_ethNetif = esp_netif_new(&serverNetifCfg);
+    }
+    else
+#endif
+    {
+        esp_netif_config_t netifCfg = ESP_NETIF_DEFAULT_ETH();
+        m_ethNetif = esp_netif_new(&netifCfg);
+    }
     if (m_ethNetif == nullptr)
     {
         ESP_LOGE(m_config.logTag, "esp_netif_new for ethernet failed");
-        return false;
+        return fail();
     }
 
+    // ---- Event handlers (instances, so teardownEthernet() can unregister them) ----
     esp_err_t err;
-    err = esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &EthWiFiManager::ethEventThunk, this);
+    err = esp_event_handler_instance_register(ETH_EVENT, ESP_EVENT_ANY_ID, &EthWiFiManager::ethEventThunk,
+                                              this, &m_ethEventInst);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "register ETH_EVENT failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
 
-    err = esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &EthWiFiManager::ipEventThunk, this);
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &EthWiFiManager::ipEventThunk,
+                                              this, &m_ipGotInst);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "register IP_EVENT_ETH_GOT_IP failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
 
-    err = esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, &EthWiFiManager::ipEventThunk, this);
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, &EthWiFiManager::ipEventThunk,
+                                              this, &m_ipLostInst);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "register IP_EVENT_ETH_LOST_IP failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    if (dhcpServerMode)
+    {
+        // Also posted for the soft-AP leases; onIpEvent() filters by netif.
+        err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED,
+                                                  &EthWiFiManager::ipEventThunk, this, &m_ipApAssignedInst);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(m_config.logTag, "register IP_EVENT_AP_STAIPASSIGNED failed: %s", esp_err_to_name(err));
+            return fail();
+        }
+    }
+#endif
 
     esp_eth_mac_t *mac = nullptr;
     esp_eth_phy_t *phy = nullptr;
@@ -1122,10 +1433,12 @@ bool EthWiFiManager::initEthernet()
         default:                   phy = esp_eth_phy_new_lan87xx(&phyCfg); break;
         }
 
+        m_ethMac = mac;
+        m_ethPhy = phy;
         if (mac == nullptr || phy == nullptr)
         {
             ESP_LOGE(m_config.logTag, "EMAC MAC/PHY init failed");
-            return false;
+            return fail();
         }
     }
     else
@@ -1143,14 +1456,16 @@ bool EthWiFiManager::initEthernet()
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
         {
             ESP_LOGE(m_config.logTag, "spi_bus_initialize failed: %s", esp_err_to_name(err));
-            return false;
+            return fail();
         }
+        // ESP_ERR_INVALID_STATE: the bus belongs to somebody else, never free it.
+        m_ethOwnsSpiBus = (err == ESP_OK);
 
         err = gpio_install_isr_service(0);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
         {
             ESP_LOGE(m_config.logTag, "gpio_install_isr_service failed: %s", esp_err_to_name(err));
-            return false;
+            return fail();
         }
 
         m_spiDevCfg = {};
@@ -1182,13 +1497,16 @@ bool EthWiFiManager::initEthernet()
 #endif
         default:
             ESP_LOGE(m_config.logTag, "Selected SPI module is not compiled in (check ETHWIFI_NO_* build flags)");
-            return false;
+            return fail();
         }
 
         eth_mac_config_t macCfg = ETH_MAC_DEFAULT_CONFIG();
         macCfg.rx_task_stack_size = m_config.ethernet.macRxTaskStackSize;
         eth_phy_config_t phyCfg = ETH_PHY_DEFAULT_CONFIG();
-        phyCfg.reset_gpio_num = GPIO_NUM_NC;
+        // GPIO_NUM_NC (default) keeps the driver from touching any reset line. When set,
+        // the library has already reset the module before the probe; the driver resets
+        // the PHY once more during esp_eth_driver_install(), which is harmless.
+        phyCfg.reset_gpio_num = m_config.ethernet.resetPin;
 
         switch (m_config.ethernet.spiModule)
         {
@@ -1251,9 +1569,11 @@ bool EthWiFiManager::initEthernet()
             break;
         }
 
+        m_ethMac = mac;
+        m_ethPhy = phy;
         if (mac == nullptr || phy == nullptr)
         {
-            return false;
+            return fail();
         }
     } // end SPI block
 
@@ -1264,19 +1584,21 @@ bool EthWiFiManager::initEthernet()
         ethCfg.check_link_period_ms  = m_config.ethernet.emacLinkCheckPeriodMs;
     }
 #endif
-    err = esp_eth_driver_install(&ethCfg, &m_ethHandle);
+    esp_eth_handle_t ethHandle = nullptr;
+    err = esp_eth_driver_install(&ethCfg, &ethHandle);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "esp_eth_driver_install failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
+    m_ethHandle = ethHandle;
 
     uint8_t macAddr[6] = {};
     err = esp_read_mac(macAddr, ESP_MAC_ETH);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "esp_read_mac failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
 
     ESP_LOGD(m_config.logTag, "[ETH] MAC: %02x:%02x:%02x:%02x:%02x:%02x",
@@ -1286,29 +1608,79 @@ bool EthWiFiManager::initEthernet()
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "esp_eth_ioctl ETH_CMD_S_MAC_ADDR failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
 
     m_ethGlue = esp_eth_new_netif_glue(m_ethHandle);
     if (m_ethGlue == nullptr)
     {
         ESP_LOGE(m_config.logTag, "esp_eth_new_netif_glue failed");
-        return false;
+        return fail();
     }
 
     err = esp_netif_attach(m_ethNetif, m_ethGlue);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "esp_netif_attach failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
+
+    // ---- Addressing, applied while the driver is still stopped ----
+    if (staticIp)
+    {
+        // Stop the DHCP client first so no DISCOVER ever leaves the interface, then
+        // store the static configuration. The netif is not up yet, so ESP-IDF posts no
+        // IP event here; the library reports the address itself on link-up.
+        err = esp_netif_dhcpc_stop(m_ethNetif);
+        if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+        {
+            ESP_LOGE(m_config.logTag, "[ETH] esp_netif_dhcpc_stop failed: %s", esp_err_to_name(err));
+            return fail();
+        }
+
+        esp_netif_ip_info_t ipInfo = {};
+        ipInfo.ip = toEspIp4(m_config.ethernet.localIP);
+        ipInfo.gw = toEspIp4(m_config.ethernet.gateway);
+        ipInfo.netmask = toEspIp4(m_config.ethernet.subnet);
+        err = esp_netif_set_ip_info(m_ethNetif, &ipInfo);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(m_config.logTag, "[ETH] Static IP set failed: %s", esp_err_to_name(err));
+            return fail();
+        }
+
+        if (m_config.ethernet.dns1 != IPAddress((uint32_t)0))
+        {
+            esp_netif_dns_info_t dnsMain = {};
+            dnsMain.ip.u_addr.ip4 = toEspIp4(m_config.ethernet.dns1);
+            dnsMain.ip.type = ESP_IPADDR_TYPE_V4;
+            esp_netif_set_dns_info(m_ethNetif, ESP_NETIF_DNS_MAIN, &dnsMain);
+        }
+        if (m_config.ethernet.dns2 != IPAddress((uint32_t)0))
+        {
+            esp_netif_dns_info_t dnsBackup = {};
+            dnsBackup.ip.u_addr.ip4 = toEspIp4(m_config.ethernet.dns2);
+            dnsBackup.ip.type = ESP_IPADDR_TYPE_V4;
+            esp_netif_set_dns_info(m_ethNetif, ESP_NETIF_DNS_BACKUP, &dnsBackup);
+        }
+        ESP_LOGI(m_config.logTag, "[ETH] Static IP configured: " IPSTR, IP2STR(&ipInfo.ip));
+    }
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    else if (dhcpServerMode)
+    {
+        if (!configureDhcpServer())
+        {
+            return fail();
+        }
+    }
+#endif
 
     ESP_LOGD(m_config.logTag, "[ETH] Starting driver...");
     err = esp_eth_start(m_ethHandle);
     if (err != ESP_OK)
     {
         ESP_LOGE(m_config.logTag, "esp_eth_start failed: %s", esp_err_to_name(err));
-        return false;
+        return fail();
     }
 
     return true;
@@ -1363,6 +1735,28 @@ void EthWiFiManager::onEthEvent(int32_t eventId)
         m_ethHasIp = false;
         fireEvent(Event::EthLinkUp);
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+        if (m_config.ethernet.dhcpServerEnabled)
+        {
+            // Local-only link: serve the peer, but never touch the default route,
+            // the DNS servers or the WiFi STA, and do not report InterfaceChanged.
+            ESP_LOGI(m_config.logTag, "[ETH] Link UP (DHCP server, local link only)");
+            if (m_ethNetif != nullptr)
+            {
+                // Safety net: ESP-IDF normally has the server running already (it starts
+                // together with the netif). Returns ALREADY_STARTED in that case.
+                const esp_err_t startErr = esp_netif_dhcps_start(m_ethNetif);
+                if (startErr != ESP_OK && startErr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED)
+                {
+                    ESP_LOGW(m_config.logTag, "[ETH] esp_netif_dhcps_start failed: %s", esp_err_to_name(startErr));
+                }
+            }
+            m_ethHasIp = true;
+            fireEvent(Event::EthGotIP, m_config.ethernet.localIP);
+            break;
+        }
+#endif // ESP_IDF_VERSION >= 5.1
+
         if (m_config.ethernet.useDhcp)
         {
             ESP_LOGI(m_config.logTag, "[ETH] Link UP (DHCP)");
@@ -1375,10 +1769,9 @@ void EthWiFiManager::onEthEvent(int32_t eventId)
 
         if (m_ethNetif != nullptr)
         {
-            esp_netif_dhcpc_stop(m_ethNetif);
-
             if (m_config.ethernet.useDhcp)
             {
+                esp_netif_dhcpc_stop(m_ethNetif);
                 esp_netif_dhcpc_start(m_ethNetif);
                 // IDF may promote the ETH netif to "default" as soon as its
                 // link is up, routing all traffic (including DNS) via ETH even
@@ -1396,51 +1789,26 @@ void EthWiFiManager::onEthEvent(int32_t eventId)
             }
             else
             {
-                esp_netif_ip_info_t ipInfo = {};
-                ipInfo.ip = toEspIp4(m_config.ethernet.localIP);
-                ipInfo.gw = toEspIp4(m_config.ethernet.gateway);
-                ipInfo.netmask = toEspIp4(m_config.ethernet.subnet);
-
-                esp_err_t setIpErr = esp_netif_set_ip_info(m_ethNetif, &ipInfo);
-                if (setIpErr != ESP_OK)
+                // The static IP and DNS were stored before esp_eth_start() (initEthernet()),
+                // and the DHCP client is stopped. ESP-IDF may or may not post its own
+                // IP_EVENT_ETH_GOT_IP for it (onIpEvent() ignores it in static mode), so the
+                // library is the single emitter of EthGotIP / InterfaceChanged here.
+                m_ethHasIp = true;
+                m_wifiFallbackActive = false; // ETH is up and routable; reset for any future down-episode
+                ESP_LOGI(m_config.logTag, "[ETH] Static IP applied");
+                fireEvent(Event::EthGotIP, m_config.ethernet.localIP);
+                fireEvent(Event::InterfaceChanged, m_config.ethernet.localIP);
+                setDefaultNetif(m_ethNetif);
+                applyDnsFromNetif(m_ethNetif);
+#if defined(ETHWIFI_AP_ROUTER)
+                if (m_apRouterMode)
                 {
-                    ESP_LOGE(m_config.logTag, "[ETH] Static IP set failed: %s", esp_err_to_name(setIpErr));
+                    updateApDns();
                 }
                 else
-                {
-                    esp_netif_dns_info_t dnsMain = {};
-                    dnsMain.ip.u_addr.ip4 = toEspIp4(m_config.ethernet.dns1);
-                    dnsMain.ip.type = ESP_IPADDR_TYPE_V4;
-
-                    esp_netif_dns_info_t dnsBackup = {};
-                    dnsBackup.ip.u_addr.ip4 = toEspIp4(m_config.ethernet.dns2);
-                    dnsBackup.ip.type = ESP_IPADDR_TYPE_V4;
-
-                    if (m_config.ethernet.dns1 != IPAddress((uint32_t)0))
-                    {
-                        esp_netif_set_dns_info(m_ethNetif, ESP_NETIF_DNS_MAIN, &dnsMain);
-                    }
-                    if (m_config.ethernet.dns2 != IPAddress((uint32_t)0))
-                    {
-                        esp_netif_set_dns_info(m_ethNetif, ESP_NETIF_DNS_BACKUP, &dnsBackup);
-                    }
-
-                    m_ethHasIp = true;
-                    ESP_LOGI(m_config.logTag, "[ETH] Static IP applied");
-                    fireEvent(Event::EthGotIP, m_config.ethernet.localIP);
-                    fireEvent(Event::InterfaceChanged, m_config.ethernet.localIP);
-                    setDefaultNetif(m_ethNetif);
-                    applyDnsFromNetif(m_ethNetif);
-#if defined(ETHWIFI_AP_ROUTER)
-                    if (m_apRouterMode)
-                    {
-                        updateApDns();
-                    }
-                    else
 #endif
-                    {
-                        stopWiFi();
-                    }
+                {
+                    stopWiFi();
                 }
             }
         }
@@ -1451,6 +1819,11 @@ void EthWiFiManager::onEthEvent(int32_t eventId)
         m_ethHasIp = false;
         ESP_LOGW(m_config.logTag, "[ETH] Link DOWN");
         fireEvent(Event::EthLinkDown);
+        if (m_config.ethernet.dhcpServerEnabled)
+        {
+            // Local-only link: the active route did not change, WiFi is untouched.
+            break;
+        }
         fireEvent(Event::InterfaceChanged);
 #if defined(ETHWIFI_AP_ROUTER)
         if (!m_apRouterMode)
@@ -1508,9 +1881,31 @@ void EthWiFiManager::onEthEvent(int32_t eventId)
 
 void EthWiFiManager::onIpEvent(int32_t eventId, void *eventData)
 {
+    if (eventId == IP_EVENT_AP_STAIPASSIGNED)
+    {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+        // Posted by the DHCP server of any netif, including the soft-AP: keep only ours.
+        auto *ev = static_cast<ip_event_ap_staipassigned_t *>(eventData);
+        if (ev != nullptr && m_ethNetif != nullptr && ev->esp_netif == m_ethNetif)
+        {
+            m_ethPeerIp = ev->ip.addr;
+            ESP_LOGI(m_config.logTag, "[ETH] DHCP lease assigned to peer " IPSTR, IP2STR(&ev->ip));
+            fireEvent(Event::EthClientAssigned, IPAddress(ev->ip.addr));
+        }
+#endif
+        return;
+    }
+
     if (eventId == IP_EVENT_ETH_GOT_IP)
     {
         auto *ev = static_cast<ip_event_got_ip_t *>(eventData);
+        if (!m_config.ethernet.useDhcp)
+        {
+            // Static IP / DHCP server mode: EthGotIP and InterfaceChanged are fired by
+            // the link-up handler, exactly once per link-up.
+            ESP_LOGD(m_config.logTag, "[ETH] Ignoring IDF got-IP event (static configuration)");
+            return;
+        }
         // Discard stale DHCP completions: the DHCP ACK can arrive after
         // ETHERNET_EVENT_DISCONNECTED has already fired (the offer/ACK was
         // in-flight when the link went down).  If we honour it we call
@@ -1549,7 +1944,7 @@ void EthWiFiManager::onIpEvent(int32_t eventId, void *eventData)
     if (eventId == IP_EVENT_STA_GOT_IP)
     {
         auto *ev = static_cast<ip_event_got_ip_t *>(eventData);
-        if (!m_ethHasIp)
+        if (!ethIsRoute())
         {
             ESP_LOGI(m_config.logTag, "[WiFi] IP=" IPSTR " GW=" IPSTR " MASK=" IPSTR " route=WiFi",
                      IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw), IP2STR(&ev->ip_info.netmask));
@@ -1577,6 +1972,10 @@ void EthWiFiManager::onIpEvent(int32_t eventId, void *eventData)
 
     if (eventId == IP_EVENT_ETH_LOST_IP)
     {
+        if (m_config.ethernet.dhcpServerEnabled)
+        {
+            return; // local-only link: not part of the failover logic
+        }
         // This fires when the ETH IP address is released (cable pulled, DHCP
         // lease expired, etc.).  It is a reliable safety net for the case where
         // ETHERNET_EVENT_DISCONNECTED was missed by the IDF EMAC driver.
@@ -1639,9 +2038,9 @@ void EthWiFiManager::onWiFiEvent(int32_t eventId)
         return;
     }
 
-    if (!m_ethHasIp)
+    if (!ethIsRoute())
     {
-        if (m_ethLinkUp)
+        if (m_ethLinkUp && !m_config.ethernet.dhcpServerEnabled)
         {
             // ETH link is currently up (boot-time autoneg jitter or re-establishing).
             // Don't hammer WiFi reconnects — the ETH driver is still settling.
