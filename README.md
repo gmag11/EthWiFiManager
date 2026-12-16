@@ -203,6 +203,10 @@ network.begin(cfg);
 - Requires **ESP-IDF >= 5.1** (Arduino-ESP32 3.x). On older versions `begin()` returns false and logs an error. The `dhcpServer()` API and the config fields still compile everywhere.
 - It cannot be used with `beginApRouter()`, where Ethernet is the upstream: it returns false and logs an error.
 
+## Changes in 0.4.1
+
+- **Fix, ESP-IDF 4.x (Arduino-ESP32 2.x) with W5500 or DM9051:** a failed Ethernet initialisation left the SPI device attached. The SPI bus could not be freed, and every retry attached one more device. The device is now removed during cleanup.
+
 ## Changes in 0.4.0
 
 - New `ethernet.resetPin`, `ethernet.dhcpServer()`, `ethernet.dhcpPoolStart`, `ethernet.dhcpPoolSize`, `ethernetPeerIP()` and `Event::EthClientAssigned`. All are opt-in; the defaults behave like 0.3.3.

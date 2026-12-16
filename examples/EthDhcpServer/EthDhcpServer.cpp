@@ -6,7 +6,10 @@
  * offering neither a gateway nor DNS servers. Ethernet is a local-only link:
  * if WiFi is enabled it stays the default route to the Internet.
  *
- * Hardware: Waveshare ESP32-S3-ETH (W5500 on SPI2_HOST, RST on GPIO9).
+ * Hardware:
+ *   - Default: Waveshare ESP32-S3-ETH (W5500 on SPI2_HOST, RST on GPIO9).
+ *   - With -DETHDHCP_INTERNAL_EMAC: ESP32 classic with internal EMAC + LAN8720A,
+ *     pins of the WT32-ETH01 / WT32-ETH02 boards.
  * Requires ESP-IDF >= 5.1 (Arduino-ESP32 3.x).
  *
  * WiFi is optional. To enable it, pass the credentials as build flags, e.g.
@@ -178,6 +181,19 @@ void setup()
 #endif
 
     config.ethernet.enabled   = true;
+#if defined(ETHDHCP_INTERNAL_EMAC)
+    // WT32-ETH01 / WT32-ETH02: internal EMAC + LAN8720A over RMII.
+    config.ethernet.mode                  = EthWiFiManager::EthernetMode::InternalEmac;
+    config.ethernet.emacPhyChip           = EthWiFiManager::EmacPhyChip::LAN8720;
+    config.ethernet.emacPhyAddr           = 1;
+    config.ethernet.emacMdcPin            = GPIO_NUM_23;
+    config.ethernet.emacMdioPin           = GPIO_NUM_18;
+    config.ethernet.emacPhyResetPin       = GPIO_NUM_16;
+    config.ethernet.emacRmiiRefClkPin     = GPIO_NUM_0;
+    config.ethernet.emacRmiiClockExtInput = true;
+    config.ethernet.emacAutoNegoTimeoutMs = 1500;
+    config.ethernet.emacLinkCheckPeriodMs = 500;
+#else
     config.ethernet.mode      = EthWiFiManager::EthernetMode::Spi;
     config.ethernet.spiModule = EthWiFiManager::SpiModule::W5500;
     config.ethernet.spiHost   = SPI2_HOST;
@@ -187,6 +203,7 @@ void setup()
     config.ethernet.csPin     = GPIO_NUM_14;
     config.ethernet.intPin    = GPIO_NUM_10;
     config.ethernet.resetPin  = GPIO_NUM_9;
+#endif
 
     // The ESP32 is 192.168.7.1 and leases 192.168.7.2 to the peer.
     config.ethernet.dhcpServer(IPAddress(192, 168, 7, 1), IPAddress(255, 255, 255, 0));

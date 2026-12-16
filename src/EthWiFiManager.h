@@ -436,6 +436,11 @@ private:
     esp_eth_mac_t *m_ethMac = nullptr;   ///< owned by us until released in teardownEthernet()
     esp_eth_phy_t *m_ethPhy = nullptr;   ///< owned by us until released in teardownEthernet()
     bool m_ethOwnsSpiBus = false;        ///< true when initEthernet() initialised the SPI bus
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
+    /// IDF 4.x only: SPI device attached by initEthernet(). The W5500 and DM9051 MAC drivers
+    /// of IDF 4.4 do not remove it in del(), so teardownEthernet() must.
+    spi_device_handle_t m_ethSpiDev = nullptr;
+#endif
 
     // Handler instances, kept so teardownEthernet() can unregister them precisely.
     esp_event_handler_instance_t m_ethEventInst = nullptr;

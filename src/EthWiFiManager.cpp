@@ -1210,6 +1210,7 @@ bool EthWiFiManager::configureDhcpServer()
 void EthWiFiManager::teardownEthernet()
 {
     bool driverReleased = true;
+    bool macDeleted = false;
 
     if (m_ethHandle != nullptr)
     {
@@ -1242,6 +1243,7 @@ void EthWiFiManager::teardownEthernet()
         if (m_ethMac != nullptr)
         {
             m_ethMac->del(m_ethMac);
+            macDeleted = true;
         }
         if (m_ethPhy != nullptr)
         {
@@ -1250,6 +1252,26 @@ void EthWiFiManager::teardownEthernet()
     }
     m_ethMac = nullptr;
     m_ethPhy = nullptr;
+    (void)macDeleted; // only read on IDF 4.x with KSZ8851SNL compiled in
+
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
+    // IDF 4.x: the library attached the SPI device itself. The KSZ8851SNL MAC driver removes
+    // it in del(); the W5500 and DM9051 drivers do not, and when the MAC was never created
+    // nobody else will. It must go before spi_bus_free(), which fails while a device is attached.
+    if (m_ethSpiDev != nullptr && driverReleased)
+    {
+#if ETHWIFI_KSZ8851SNL
+        const bool removedByDriver = macDeleted && m_config.ethernet.spiModule == SpiModule::KSZ8851SNL;
+#else
+        const bool removedByDriver = false;
+#endif
+        if (!removedByDriver)
+        {
+            spi_bus_remove_device(m_ethSpiDev);
+        }
+        m_ethSpiDev = nullptr;
+    }
+#endif
 
     if (m_ethEventInst != nullptr)
     {
@@ -1516,9 +1538,14 @@ bool EthWiFiManager::initEthernet()
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
             eth_dm9051_config_t dm9051Cfg = ETH_DM9051_DEFAULT_CONFIG(m_config.ethernet.spiHost, &m_spiDevCfg);
 #else
-            spi_device_handle_t spiHandleDm;
-            spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &spiHandleDm);
-            eth_dm9051_config_t dm9051Cfg = ETH_DM9051_DEFAULT_CONFIG(spiHandleDm);
+            err = spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &m_ethSpiDev);
+            if (err != ESP_OK)
+            {
+                m_ethSpiDev = nullptr;
+                ESP_LOGE(m_config.logTag, "spi_bus_add_device failed: %s", esp_err_to_name(err));
+                return fail();
+            }
+            eth_dm9051_config_t dm9051Cfg = ETH_DM9051_DEFAULT_CONFIG(m_ethSpiDev);
 #endif // ESP_IDF_VERSION
             dm9051Cfg.int_gpio_num = m_config.ethernet.intPin;
             mac = esp_eth_mac_new_dm9051(&dm9051Cfg, &macCfg);
@@ -1534,9 +1561,14 @@ bool EthWiFiManager::initEthernet()
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
             eth_ksz8851snl_config_t kszCfg = ETH_KSZ8851SNL_DEFAULT_CONFIG(m_config.ethernet.spiHost, &m_spiDevCfg);
 #else
-            spi_device_handle_t spiHandleKsz;
-            spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &spiHandleKsz);
-            eth_ksz8851snl_config_t kszCfg = ETH_KSZ8851SNL_DEFAULT_CONFIG(spiHandleKsz);
+            err = spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &m_ethSpiDev);
+            if (err != ESP_OK)
+            {
+                m_ethSpiDev = nullptr;
+                ESP_LOGE(m_config.logTag, "spi_bus_add_device failed: %s", esp_err_to_name(err));
+                return fail();
+            }
+            eth_ksz8851snl_config_t kszCfg = ETH_KSZ8851SNL_DEFAULT_CONFIG(m_ethSpiDev);
 #endif // ESP_IDF_VERSION
             kszCfg.int_gpio_num = m_config.ethernet.intPin;
             mac = esp_eth_mac_new_ksz8851snl(&kszCfg, &macCfg);
@@ -1552,9 +1584,14 @@ bool EthWiFiManager::initEthernet()
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
             eth_w5500_config_t w5500Cfg = ETH_W5500_DEFAULT_CONFIG(m_config.ethernet.spiHost, &m_spiDevCfg);
 #else
-            spi_device_handle_t spiHandleW5;
-            spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &spiHandleW5);
-            eth_w5500_config_t w5500Cfg = ETH_W5500_DEFAULT_CONFIG(spiHandleW5);
+            err = spi_bus_add_device(m_config.ethernet.spiHost, &m_spiDevCfg, &m_ethSpiDev);
+            if (err != ESP_OK)
+            {
+                m_ethSpiDev = nullptr;
+                ESP_LOGE(m_config.logTag, "spi_bus_add_device failed: %s", esp_err_to_name(err));
+                return fail();
+            }
+            eth_w5500_config_t w5500Cfg = ETH_W5500_DEFAULT_CONFIG(m_ethSpiDev);
 #endif // ESP_IDF_VERSION
             w5500Cfg.int_gpio_num = m_config.ethernet.intPin;
             mac = esp_eth_mac_new_w5500(&w5500Cfg, &macCfg);

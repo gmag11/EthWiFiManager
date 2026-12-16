@@ -29,8 +29,13 @@
 #include <Arduino.h>
 #include <EthWiFiManager.h>
 
+// Override with build flags: -DWIFI_SSID=\"name\" -DWIFI_PASS=\"password\"
+#ifndef WIFI_SSID
 #define WIFI_SSID "SSID"
+#endif
+#ifndef WIFI_PASS
 #define WIFI_PASS "PASSWORD"
+#endif
 
 EthWiFiManager network;
 
