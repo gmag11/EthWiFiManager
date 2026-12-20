@@ -12,6 +12,14 @@
 #include <esp_mac.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
+// ESP-IDF 6 dropped the HT20/HT40 names (IDF 5.x has both, IDF 4.4 only HT*).
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define EWM_WIFI_BW_20 WIFI_BW20
+#define EWM_WIFI_BW_40 WIFI_BW40
+#else
+#define EWM_WIFI_BW_20 WIFI_BW_HT20
+#define EWM_WIFI_BW_40 WIFI_BW_HT40
+#endif
 
 #include <driver/gpio.h>
 #include <driver/spi_master.h>
@@ -31,8 +39,31 @@
 #if defined(CONFIG_LWIP_IPV4_NAPT) && CONFIG_LWIP_IPV4_NAPT
 #include <lwip/lwip_napt.h>
 #include <lwip/tcpip.h>
+
 #endif
 #endif // ETHWIFI_AP_ROUTER
+
+// ── ESP-IDF 6 (Arduino 4) compatibility ──────────────────────────────────────
+// IDF 6 moved the SPI Ethernet drivers out of esp_eth into managed components
+// (espressif__w5500, __dm9051, __ksz8851snl), so their CONFIG_ETH_SPI_ETHERNET_*
+// symbols are no longer set: detect them by header, as Arduino's ETH.h does.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+  #if defined __has_include && __has_include("esp_eth_phy_w5500.h")
+    #define CONFIG_ETH_SPI_ETHERNET_W5500 1
+    #include "esp_eth_mac_w5500.h"
+    #include "esp_eth_phy_w5500.h"
+  #endif
+  #if defined __has_include && __has_include("esp_eth_phy_dm9051.h")
+    #define CONFIG_ETH_SPI_ETHERNET_DM9051 1
+    #include "esp_eth_mac_dm9051.h"
+    #include "esp_eth_phy_dm9051.h"
+  #endif
+  #if defined __has_include && __has_include("esp_eth_phy_ksz8851snl.h")
+    #define CONFIG_ETH_SPI_ETHERNET_KSZ8851SNL 1
+    #include "esp_eth_mac_ksz8851snl.h"
+    #include "esp_eth_phy_ksz8851snl.h"
+  #endif
+#endif
 
 // ── EthWiFiManager per-module feature flags ───────────────────────────────────
 // Each Ethernet backend is enabled by default when the underlying ESP-IDF
@@ -160,7 +191,7 @@ public:
         const char *ssid           = "ESP32-AP";   ///< AP network name
         const char *password       = nullptr;       ///< nullptr or <8 chars → open; ≥8 chars → WPA2-PSK
         uint8_t     channel        = 1;             ///< 802.11 channel (ignored when STA is connected; the STA channel is used instead)
-        wifi_bandwidth_t bandwidth = WIFI_BW_HT20;  ///< Channel bandwidth: WIFI_BW_HT20 or WIFI_BW_HT40
+        wifi_bandwidth_t bandwidth = EWM_WIFI_BW_20;  ///< Channel bandwidth: WIFI_BW_HT20 or WIFI_BW_HT40
         uint8_t     maxConnections = 4;             ///< Maximum simultaneous AP clients
         IPAddress   localIP        = IPAddress(192, 168, 4, 1);
         IPAddress   gateway        = IPAddress(192, 168, 4, 1);

@@ -106,7 +106,7 @@ Chip support is compiled in via Kconfig / `sdkconfig`:
 - `CONFIG_ETH_SPI_ETHERNET_DM9051`
 - `CONFIG_ETH_SPI_ETHERNET_KSZ8851SNL`
 
-All three are enabled by default in the Arduino-ESP32 framework.
+All three are enabled by default in the Arduino-ESP32 framework. On ESP-IDF 6 (Arduino-ESP32 4.x) these drivers are managed components instead (`espressif/w5500`, `espressif/dm9051`, `espressif/ksz8851snl`) and no longer set these symbols; the library detects each one by its header.
 
 ## Configuring the Internal EMAC (ESP32 classic only)
 
@@ -148,7 +148,7 @@ cfg.ethernet.emacRmiiClockExtInput = true;        // true = PHY drives REF_CLK (
 
 > **RMII clock**: Most hobbyist modules (e.g. WT32-ETH01, Olimex ESP32-EVB) supply an external 50 MHz crystal to the PHY and route REF_CLK back to GPIO0 (`emacRmiiClockExtInput = true`).  
 > Set `emacRmiiClockExtInput = false` if your board instead expects the ESP32 to output the clock.
-> **Kconfig guards**: PHY drivers are gated by `CONFIG_ETH_PHY_IP101`, `CONFIG_ETH_PHY_RTL8201`, `CONFIG_ETH_PHY_LAN87XX`, `CONFIG_ETH_PHY_DP83848`, `CONFIG_ETH_PHY_KSZ80XX`. All are enabled by default in Arduino-ESP32.
+> **Kconfig guards**: PHY drivers are gated by `CONFIG_ETH_PHY_IP101`, `CONFIG_ETH_PHY_RTL8201`, `CONFIG_ETH_PHY_LAN87XX`, `CONFIG_ETH_PHY_DP83848`, `CONFIG_ETH_PHY_KSZ80XX`. All are enabled by default in Arduino-ESP32. ESP-IDF 6 (Arduino-ESP32 4.x) dropped the chip-specific drivers: every `EmacPhyChip` then uses the generic IEEE 802.3 PHY driver, as Arduino's own `ETH` library does.
 > **Compile-time safety**: `EthernetMode::InternalEmac` and the entire `EmacPhyChip` enum only exist when `CONFIG_ETH_USE_ESP32_EMAC` is defined (ESP32 classic). Attempting to use them on other targets (ESP32-S3, C3, etc.) results in a compile error.
 
 ## DHCP and Static IPs
@@ -202,6 +202,13 @@ network.begin(cfg);
 - A peer that keeps an old lease from another network and never re-requests it stays unreachable until it renews. Resetting the module (`resetPin`) makes the link go down and up, which makes standard DHCP clients acquire again.
 - Requires **ESP-IDF >= 5.1** (Arduino-ESP32 3.x). On older versions `begin()` returns false and logs an error. The `dhcpServer()` API and the config fields still compile everywhere.
 - It cannot be used with `beginApRouter()`, where Ethernet is the upstream: it returns false and logs an error.
+
+## Changes in 0.4.2
+
+- **ESP-IDF 6 (Arduino-ESP32 4.x) support.** Builds on ESP-IDF 4.4, 5.x and 6.x:
+  - The WiFi bandwidth default uses `WIFI_BW20` on ESP-IDF 6, where `WIFI_BW_HT20` no longer exists.
+  - The W5500, DM9051 and KSZ8851SNL drivers moved to managed components and no longer set `CONFIG_ETH_SPI_ETHERNET_*`. They are now detected by header. Before, Ethernet was silently disabled on ESP-IDF 6.
+  - Internal EMAC: the chip-specific PHY drivers were removed, so the generic IEEE 802.3 driver is used. The SMI pins use `smi_gpio` from ESP-IDF 5.4 on.
 
 ## Changes in 0.4.1
 
