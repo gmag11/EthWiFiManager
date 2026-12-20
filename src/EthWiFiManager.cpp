@@ -3,6 +3,19 @@
 #include <lwip/dns.h>
 #include <lwip/ip4_addr.h>
 #include <esp_idf_version.h>
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+// IDF 6 removed the chip-specific RMII PHY drivers: the generic IEEE 802.3
+// driver handles LAN87xx, IP101, RTL8201, DP83848 and KSZ80xx (as Arduino's
+// ETH.cpp does).
+#define esp_eth_phy_new_lan87xx  esp_eth_phy_new_generic
+#define esp_eth_phy_new_ip101    esp_eth_phy_new_generic
+#define esp_eth_phy_new_rtl8201  esp_eth_phy_new_generic
+#define esp_eth_phy_new_dp83848  esp_eth_phy_new_generic
+#define esp_eth_phy_new_ksz80xx  esp_eth_phy_new_generic
+#define esp_eth_phy_new_ksz8041  esp_eth_phy_new_generic
+#define esp_eth_phy_new_ksz8081  esp_eth_phy_new_generic
+#endif
 #include <esp_netif_net_stack.h>
 #include <lwip/netif.h>
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
@@ -540,7 +553,7 @@ bool EthWiFiManager::enableAP(const ApConfig &cfg)
     m_apActive = true;
     ESP_LOGI(m_config.logTag, "[AP] Started: SSID=%s ch=%u bw=%s auth=%s IP=%s",
              cfg.ssid, channel,
-             cfg.bandwidth == WIFI_BW_HT40 ? "HT40" : "HT20",
+             cfg.bandwidth == EWM_WIFI_BW_40 ? "HT40" : "HT20",
              hasPwd ? "WPA2-PSK" : "open",
              cfg.localIP.toString().c_str());
     return true;
@@ -1411,17 +1424,19 @@ bool EthWiFiManager::initEthernet()
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
         // IDF 5.x: EMAC-specific config moved to eth_esp32_emac_config_t
         eth_esp32_emac_config_t emacCfg = ETH_ESP32_EMAC_DEFAULT_CONFIG();
-        // smi_mdc/mdio_gpio_num are deprecated in IDF 5.4+ (replaced by smi_gpio struct)
-        // but remain functional; suppress the warning for portability across IDF 5.x.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+        // IDF 5.4 added smi_gpio; IDF 6 removed smi_mdc/mdio_gpio_num.
+        emacCfg.smi_gpio.mdc_num  = m_config.ethernet.emacMdcPin;
+        emacCfg.smi_gpio.mdio_num = m_config.ethernet.emacMdioPin;
+#else
         emacCfg.smi_mdc_gpio_num  = m_config.ethernet.emacMdcPin;
         emacCfg.smi_mdio_gpio_num = m_config.ethernet.emacMdioPin;
-#pragma GCC diagnostic pop
+#endif
         emacCfg.clock_config.rmii.clock_mode =
             m_config.ethernet.emacRmiiClockExtInput ? EMAC_CLK_EXT_IN : EMAC_CLK_OUT;
+        // emac_rmii_clock_gpio_t is an enum in IDF 5.x and a plain int in IDF 6
         emacCfg.clock_config.rmii.clock_gpio =
-            (emac_rmii_clock_gpio_t)(int)m_config.ethernet.emacRmiiRefClkPin;
+            (decltype(emacCfg.clock_config.rmii.clock_gpio))(int)m_config.ethernet.emacRmiiRefClkPin;
         mac = esp_eth_mac_new_esp32(&emacCfg, &macCfg);
 #else
         // IDF 4.x: EMAC config is directly in eth_mac_config_t
